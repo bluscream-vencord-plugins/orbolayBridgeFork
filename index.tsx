@@ -4,24 +4,29 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { DataStore } from "@api/index";
+import * as DataStore from "@api/DataStore";
 import { isPluginEnabled } from "@api/PluginManager";
 import { definePluginSettings } from "@api/Settings";
-import { Button } from "@components/Button";
+import { Button, ButtonVariant } from "@components/Button";
 import { detectClient } from "@plugins/_core/supportHelper";
 import showMeYourName from "@plugins/showMeYourName";
 import { EquicordDevs } from "@utils/constants";
 import { Logger } from "@utils/Logger";
+import { sleep } from "@utils/misc";
 import definePlugin, { OptionType } from "@utils/types";
 import { SoundboardSound, VoiceState } from "@vencord/discord-types";
 import { findByCodeLazy } from "@webpack";
-import { ApplicationStreamingStore, ChannelStore, Constants, FluxDispatcher, GuildMemberStore, GuildStore, MediaEngineStore, React, RelationshipStore, RestAPI, RunningGameStore, SelectedChannelStore, showToast, SoundboardStore, StreamerModeStore, UserStore, VoiceStateStore } from "@webpack/common";
+import { ApplicationStreamingStore, ChannelStore, Constants, FluxDispatcher, GuildMemberStore, GuildStore, MediaEngineStore, RelationshipStore, RestAPI, RunningGameStore, SelectedChannelStore, showToast, SoundboardStore, StreamerModeStore, UserStore, useState, VoiceStateStore } from "@webpack/common";
 
-const startStreamFn: ((guildId: string | null, channelId: string, options: Record<string, unknown>) => void) | undefined = findByCodeLazy('type:"STREAM_START"');
+import { PATTERNS } from "./patterns";
+
+const startStream: (guildId: string | null, channelId: string, options: Record<string, unknown>) => void = findByCodeLazy(PATTERNS.startStreamCode);
 
 const logger = new Logger("OrbolayBridgeFork");
+const { outgoing: OUT, incoming: IN } = PATTERNS;
 
-const ORBOLAY_ICON = "https://raw.githubusercontent.com/Equicord/Equicord/refs/heads/main/browser/icon.png";
+/** A connection must stay open this long before the reconnect delay starts over, so a flapping server still backs off. */
+const STABLE_CONNECTION_MS = 5000;
 
 interface SoundboardSoundPayload {
     sound_id: string;
@@ -33,15 +38,32 @@ interface SoundboardSoundPayload {
     available: boolean;
 }
 
+/** The voice state fields Orbolay needs; both store entries and gateway updates have them. */
+interface VoiceStateFields {
+    userId: string;
+    channelId?: string | null;
+    oldChannelId?: string | null;
+    guildId?: string;
+    deaf: boolean;
+    mute: boolean;
+    selfDeaf: boolean;
+    selfMute: boolean;
+    selfStream?: boolean;
+    selfVideo?: boolean;
+}
+
 let ws: WebSocket | null = null;
 let currentChannel: string | null = null;
 let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+let stableTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectDelay = 1000;
 let wasConnected = false;
 let isRetrying = false;
 let shouldConnect = false;
 /** Orbolay asks for voice channel chat with SET_VOICE_CHANNEL_CHAT; off until it does, after every (re)connect. */
 let voiceChatEnabled = false;
+/** Voice updates are handled one after another, so a slow name lookup can't let an older state overtake a newer one. */
+let voiceQueue: Promise<void> = Promise.resolve();
 
 /**
  * Sends a command to Orbolay if the connection is open. Discord events keep coming while the plugin is still
@@ -54,122 +76,101 @@ const send = (payload: Record<string, unknown>) => {
     return true;
 };
 
-const manualReconnect = (): boolean => {
-    try {
-        if (reconnectTimeout) {
-            clearTimeout(reconnectTimeout);
-            reconnectTimeout = null;
-        }
-        reconnectDelay = (settings.store.minReconnectDelay ?? 1) * 1000;
-        isRetrying = false;
-        wasConnected = false;
-        connect();
-        return true;
-    } catch {
-        return false;
-    }
-};
-
-const sendTestNotification = (): boolean => send({
-    cmd: "MESSAGE_NOTIFICATION",
-    message: {
-        title: "**Test** Notification",
-        body: "**bold** *italic* __underline__ ~~strike~~ `code` ||spoiler||\n# Heading 1\n## Heading 2\n### Heading 3\n- Bullet one\n- Bullet two\n1. First\n2. Second",
-        icon: ORBOLAY_ICON,
-        guildId: "0",
-        channelId: "0",
-        messageId: "0",
-    }
+const notificationPayload = (title: string, body: string) => ({
+    cmd: OUT.messageNotification,
+    message: { title, body, icon: PATTERNS.icon, guildId: "0", channelId: "0", messageId: "0" }
 });
 
-const openConfig = (): boolean => {
-    if (send({ cmd: "OPEN_CONFIG" })) return true;
-    showToast({ text: "Not connected to Orbolay", variant: "critical" });
-    return false;
+/** Starts a new connection attempt now. Returns false while the plugin is off, since nothing can happen then. */
+const manualReconnect = (): boolean => {
+    if (!shouldConnect) return false;
+    clearReconnect();
+    reconnectDelay = minDelayMs();
+    isRetrying = false;
+    wasConnected = false;
+    connect();
+    return true;
+};
+
+const sendTestNotification = (): boolean => send(notificationPayload(
+    "**Test** Notification",
+    "**bold** *italic* __underline__ ~~strike~~ `code` ||spoiler||\n# Heading 1\n## Heading 2\n### Heading 3\n- Bullet one\n- Bullet two\n1. First\n2. Second"
+));
+
+const openConfig = (): boolean => send({ cmd: OUT.openConfig });
+
+/** Runs an action and toasts when it couldn't reach Orbolay, for toolbox entries that otherwise give no feedback. */
+const withToast = (action: () => boolean) => () => {
+    if (!action()) showToast({ text: "Not connected to Orbolay", variant: "critical" });
 };
 
 type BtnState = "idle" | "success" | "error";
+const BUTTON_VARIANTS: Record<BtnState, ButtonVariant> = { idle: "primary", success: "positive", error: "dangerPrimary" };
 
-const OrbolaySettingsButtons = () => {
-    const [reconnectState, setReconnectState] = React.useState<BtnState>("idle");
-    const [notifState, setNotifState] = React.useState<BtnState>("idle");
-    const [configState, setConfigState] = React.useState<BtnState>("idle");
-
-    const withFeedback = (setState: (s: BtnState) => void, action: () => boolean) => () => {
-        const ok = action();
-        setState(ok ? "success" : "error");
+function FeedbackButton({ label, action }: { label: string; action(): boolean; }) {
+    const [state, setState] = useState<BtnState>("idle");
+    const onClick = () => {
+        setState(action() ? "success" : "error");
         setTimeout(() => setState("idle"), 2000);
     };
+    return <Button variant={BUTTON_VARIANTS[state]} onClick={onClick}>{label}</Button>;
+}
 
-    const btnStyle = (state: BtnState): React.CSSProperties => ({
-        transition: "background-color 0.2s ease",
-        ...(state === "success" && { backgroundColor: "#3ba55c" }),
-        ...(state === "error" && { backgroundColor: "#ed4245" }),
-    });
-
-    return (
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "10px" }}>
-            <Button onClick={withFeedback(setReconnectState, manualReconnect)} style={btnStyle(reconnectState)}>
-                Reconnect
-            </Button>
-            <Button onClick={withFeedback(setNotifState, sendTestNotification)} style={btnStyle(notifState)}>
-                Send Test Notification
-            </Button>
-            <Button onClick={withFeedback(setConfigState, openConfig)} style={btnStyle(configState)}>
-                Open Orbolay settings
-            </Button>
-        </div>
-    );
-};
+const OrbolaySettingsButtons = () => (
+    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "10px" }}>
+        <FeedbackButton label="Reconnect" action={manualReconnect} />
+        <FeedbackButton label="Send Test Notification" action={sendTestNotification} />
+        <FeedbackButton label="Open Orbolay settings" action={openConfig} />
+    </div>
+);
 
 const settings = definePluginSettings({
     port: {
         type: OptionType.NUMBER,
         description: "Port to connect to.",
-        default: 6888,
-        restartNeeded: true
+        default: PATTERNS.defaultPort,
+        isValid: (value: number) => Number.isInteger(value) && value >= 1 && value <= 65535 || "Pick a port between 1 and 65535.",
+        onChange: () => manualReconnect()
     },
     autoReconnect: {
         type: OptionType.BOOLEAN,
         description: "Auto-reconnect to Orbolay server when connection is lost.",
         default: true,
-        restartNeeded: false
+        onChange: (enabled: boolean) => {
+            if (!enabled) clearReconnect();
+            else if (shouldConnect && !ws) scheduleReconnect();
+        }
     },
     maxReconnectDelay: {
         type: OptionType.SLIDER,
-        description: "Maximum reconnect delay (in seconds).",
+        description: "Maximum reconnect delay (in seconds). If it's below the minimum, the minimum is used.",
         markers: [5, 10, 15, 30, 45, 60, 90, 120, 180, 240, 300],
         stickToMarkers: false,
-        default: 60,
-        restartNeeded: false
+        default: 60
     },
     minReconnectDelay: {
         type: OptionType.SLIDER,
         description: "Minimum reconnect delay (in seconds).",
         markers: [1, 2, 5, 10, 15, 20, 25, 30],
         stickToMarkers: false,
-        default: 1,
-        restartNeeded: false
+        default: 1
     },
     reconnectMultiplier: {
         type: OptionType.SLIDER,
         description: "Reconnect backoff multiplier.",
         markers: [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5],
         stickToMarkers: false,
-        default: 2,
-        restartNeeded: false
+        default: 2
     },
     sendConnectedNotification: {
         type: OptionType.BOOLEAN,
         description: "Send a connected notification to Orbolay when connected successfully.",
-        default: true,
-        restartNeeded: false
+        default: true
     },
     showToasts: {
         type: OptionType.BOOLEAN,
         description: "Show toast notifications for connection events.",
-        default: true,
-        restartNeeded: false
+        default: true
     },
     buttons: {
         type: OptionType.COMPONENT,
@@ -177,128 +178,96 @@ const settings = definePluginSettings({
     }
 });
 
+const minDelayMs = () => settings.store.minReconnectDelay * 1000;
+const maxDelayMs = () => Math.max(settings.store.maxReconnectDelay, settings.store.minReconnectDelay) * 1000;
+
 const notify = (text: string, variant: "success" | "critical") => {
     if (settings.store.showToasts) showToast({ text, variant });
 };
 
-const sendConfig = () => {
-    const userId = UserStore.getCurrentUser()?.id;
-    if (userId) send({ cmd: "REGISTER_CONFIG", userId });
-};
+function clearReconnect() {
+    if (reconnectTimeout) clearTimeout(reconnectTimeout);
+    reconnectTimeout = null;
+}
 
-const waitForPopulate = async <T,>(fn: () => T): Promise<T> => {
-    while (true) {
-        const result = await fn();
-        if (result) return result;
-        await new Promise(r => setTimeout(r, 500));
-    }
-};
+function scheduleReconnect() {
+    clearReconnect();
+    const delay = reconnectDelay;
+    reconnectDelay = Math.max(minDelayMs(), Math.min(reconnectDelay * settings.store.reconnectMultiplier, maxDelayMs()));
+    logger.info(`Reconnecting in ${Math.round(delay)}ms (next backoff: ${Math.round(reconnectDelay)}ms)`);
+    reconnectTimeout = setTimeout(connect, delay);
+}
 
 const smynInVoice = () => isPluginEnabled(showMeYourName.name) && showMeYourName.settings.store.voiceChannels;
 
 /** The name ShowMeYourName would show: a friend nickname where it applies, else server nickname, display name, username. */
-const usernameFor = (guildId: string, userId: string) => {
+const usernameFor = (guildId: string | undefined, userId: string) => {
     const showFriendName = !guildId
         || smynInVoice() && !showMeYourName.settings.store.friendNameOnlyInDirectMessages;
 
     return (showFriendName && RelationshipStore.getNickname(userId)) ||
-        GuildMemberStore.getNick(guildId, userId) ||
+        (guildId && GuildMemberStore.getNick(guildId, userId)) ||
         UserStore.getUser(userId)?.globalName ||
         UserStore.getUser(userId)?.username;
 };
 
-/** A custom name set in ShowMeYourName, when it shows them in voice channels. */
-const customNameFor = async (guildId: string, userId: string) => {
-    if (!guildId || !smynInVoice() || showMeYourName.settings.store.customNameOnlyInDirectMessages) return;
-
-    return (await DataStore.get<Record<string, string>>("SMYNCustomNicknames"))?.[userId];
+/** Custom names set in ShowMeYourName, when it shows them in voice channels. Read once per payload batch. */
+const customNames = async (guildId: string | undefined) => {
+    if (!guildId || !smynInVoice() || showMeYourName.settings.store.customNameOnlyInDirectMessages) return {};
+    return (await DataStore.get<Record<string, string>>(PATTERNS.smynCustomNicknamesKey)) ?? {};
 };
 
 /** Users who just joined may not be loaded yet; give them up to three seconds. */
-const waitForUserData = async (guildId: string, userId: string) => {
+const waitForUserData = async (guildId: string | undefined, userId: string) => {
     const deadline = Date.now() + 3000;
-    while (!usernameFor(guildId, userId) && Date.now() < deadline) {
-        await new Promise(r => setTimeout(r, 100));
-    }
+    while (!usernameFor(guildId, userId) && Date.now() < deadline) await sleep(100);
 };
 
-/** The voice state fields Orbolay needs; both store entries and gateway updates have them. */
-interface VoiceStateFields {
-    userId: string;
-    channelId?: string | null;
-    deaf: boolean;
-    mute: boolean;
-    selfDeaf: boolean;
-    selfMute: boolean;
-    selfStream?: boolean;
-    stream?: boolean;
-    selfVideo?: boolean;
-    video?: boolean;
-}
+/** Whether you're streaming and this user watches it. */
+const isWatchingMe = (userId: string) => {
+    const stream = ApplicationStreamingStore.getCurrentUserActiveStream();
+    return !!stream && !!ApplicationStreamingStore.getViewerIds(stream)?.includes(userId);
+};
 
-/** Whether streams capture sound by default. ApplicationStreamingStore has this at runtime, but Equicord's types don't list it. */
-function defaultCaptureSound() {
-    const store: object = ApplicationStreamingStore;
-    if (!("getDefaultCaptureSettings" in store) || typeof store.getDefaultCaptureSettings !== "function") return true;
-    const capture: unknown = store.getDefaultCaptureSettings();
-    return typeof capture === "object" && capture !== null && "sound" in capture && typeof capture.sound === "boolean" ? capture.sound : true;
-}
-
-const stateToPayload = async (guildId: string, state: VoiceStateFields) => {
+const stateToPayload = async (guildId: string | undefined, state: VoiceStateFields, names?: Record<string, string>) => {
     await waitForUserData(guildId, state.userId);
-
-    const activeStream = ApplicationStreamingStore.getCurrentUserActiveStream();
-    const isWatchingMe = !!activeStream && !!ApplicationStreamingStore.getViewerIds(activeStream)?.includes(state.userId);
+    const custom = names ?? await customNames(guildId);
 
     return {
         userId: state.userId,
-        username: await customNameFor(guildId, state.userId) || usernameFor(guildId, state.userId),
+        username: custom[state.userId] || usernameFor(guildId, state.userId),
         avatarUrl: UserStore.getUser(state.userId)?.avatar,
         channelId: state.channelId ?? null,
         deaf: state.deaf || state.selfDeaf,
         mute: state.mute || state.selfMute,
-        streaming: state.selfStream || state.stream,
-        video: state.selfVideo || state.video,
-        watching: isWatchingMe,
+        streaming: !!state.selfStream,
+        video: !!state.selfVideo,
+        watching: isWatchingMe(state.userId),
         speaking: false,
     };
 };
 
-const channelStatesPayload = (guildId: string, voiceStates: Record<string, VoiceState>) =>
-    Promise.all(Object.values(voiceStates).map(s => stateToPayload(guildId, s)));
-
-/** The fork's own soundboard list for one server, sent with CHANNEL_JOINED for PLAY_SOUNDBOARD_SOUND. */
-const getSoundboardSounds = (guildId: string) => {
-    try {
-        const sounds = SoundboardStore?.getSoundsForGuild?.(guildId);
-        if (!sounds) return [];
-        return Object.values(sounds)
-            .filter((s: any) => s.available !== false)
-            .map((s: any) => ({
-                soundId: s.sound_id ?? s.soundId,
-                name: s.name,
-                volume: s.volume ?? 1,
-                guildId: s.guild_id ?? s.guildId,
-                emojiName: s.emoji?.name ?? "🔊",
-            }));
-    } catch {
-        return [];
-    }
+const channelStatesPayload = async (guildId: string | undefined, voiceStates: Record<string, VoiceState>) => {
+    const names = await customNames(guildId);
+    return Promise.all(Object.values(voiceStates).map(s => stateToPayload(guildId, s, names)));
 };
 
-const toSoundboardPayload = (sound: SoundboardSound, fallbackGuild?: string): SoundboardSoundPayload | null => {
-    const soundId = sound?.soundId;
-    if (!soundId) return null;
+/** The fork's own soundboard list for one server, sent with CHANNEL_JOINED for PLAY_SOUNDBOARD_SOUND. */
+const getSoundboardSounds = (guildId: string | undefined) => (guildId ? SoundboardStore.getSoundsForGuild(guildId) ?? [] : [])
+    .filter(s => s.available)
+    .map(s => ({ soundId: s.soundId, name: s.name, volume: s.volume, guildId: s.guildId, emojiName: s.emojiName, emojiId: s.emojiId }));
 
-    const guildId = sound?.guildId ?? fallbackGuild;
+const toSoundboardPayload = (sound: SoundboardSound, fallbackGuild?: string): SoundboardSoundPayload | null => {
+    if (!sound.soundId) return null;
+    const guildId = sound.guildId ?? fallbackGuild;
 
     return {
-        sound_id: soundId,
+        sound_id: sound.soundId,
         name: sound.name,
         volume: sound.volume,
-        emoji_id: sound?.emojiId ?? null,
-        emoji_name: sound?.emojiName ?? null,
-        guild_id: !guildId || guildId === "0" ? null : guildId,
+        emoji_id: sound.emojiId ?? null,
+        emoji_name: sound.emojiName ?? null,
+        guild_id: !guildId || guildId === PATTERNS.defaultSoundGuild ? null : guildId,
         available: sound.available,
     };
 };
@@ -312,46 +281,43 @@ const sendSoundboardUpdate = () => {
             if (payload) sounds.push(payload);
         }
     }
-    if (sounds.length) send({ cmd: "SOUNDBOARD_UPDATE", sounds });
+    if (sounds.length) send({ cmd: OUT.soundboardUpdate, sounds });
 };
 
-const sendChannelJoined = async (guildId: string, channelId: string, voiceStates: Record<string, VoiceState>) => {
-    send({
-        cmd: "CHANNEL_JOINED",
+/** Sends CHANNEL_JOINED unless you moved on while the names were loading. Returns whether it was sent. */
+const sendChannelJoined = async (guildId: string | undefined, channelId: string, voiceStates: Record<string, VoiceState>) => {
+    const states = await channelStatesPayload(guildId, voiceStates);
+    if (currentChannel !== channelId) return false;
+    return send({
+        cmd: OUT.channelJoined,
         guildId,
         channelId,
         channelName: ChannelStore.getChannel(channelId)?.name || "",
-        guildName: GuildStore.getGuild(guildId)?.name || "",
-        states: await channelStatesPayload(guildId, voiceStates),
+        guildName: guildId ? GuildStore.getGuild(guildId)?.name || "" : "",
+        states,
         soundboardSounds: getSoundboardSounds(guildId),
     });
 };
 
-const incoming = payload => {
+interface IncomingPayload {
+    cmd?: unknown;
+    [key: string]: unknown;
+}
+
+const asString = (value: unknown) => typeof value === "string" && value ? value : undefined;
+
+const incoming = (payload: IncomingPayload) => {
     switch (payload.cmd) {
-        case "TOGGLE_MUTE":
-            FluxDispatcher.dispatch({
-                type: "AUDIO_TOGGLE_SELF_MUTE",
-                syncRemote: true,
-                playSoundEffect: true,
-                context: "default"
-            });
+        case IN.toggleMute:
+            FluxDispatcher.dispatch({ type: "AUDIO_TOGGLE_SELF_MUTE", syncRemote: true, playSoundEffect: true, context: "default" });
             break;
-        case "TOGGLE_DEAF":
-            FluxDispatcher.dispatch({
-                type: "AUDIO_TOGGLE_SELF_DEAF",
-                syncRemote: true,
-                playSoundEffect: true,
-                context: "default"
-            });
+        case IN.toggleDeaf:
+            FluxDispatcher.dispatch({ type: "AUDIO_TOGGLE_SELF_DEAF", syncRemote: true, playSoundEffect: true, context: "default" });
             break;
-        case "DISCONNECT":
-            FluxDispatcher.dispatch({
-                type: "VOICE_CHANNEL_SELECT",
-                channelId: null
-            });
+        case IN.disconnect:
+            FluxDispatcher.dispatch({ type: "VOICE_CHANNEL_SELECT", channelId: null });
             break;
-        case "STOP_STREAM": {
+        case IN.stopStream: {
             const userId = UserStore.getCurrentUser().id;
             const voiceState = VoiceStateStore.getVoiceStateForUser(userId);
             if (!voiceState?.channelId) return;
@@ -360,106 +326,100 @@ const incoming = payload => {
 
             FluxDispatcher.dispatch({
                 type: "STREAM_STOP",
-                streamKey: `guild:${channel.guild_id}:${voiceState.channelId}:${userId}`,
+                streamKey: PATTERNS.streamKey(channel.guild_id, voiceState.channelId, userId),
                 appContext: "APP"
             });
-
             break;
         }
-        case "NAVIGATE": {
-            if (!payload.guild_id || !payload.channel_id || !payload.message_id) break;
-
-            const { guild_id, channel_id, message_id } = payload;
-            FluxDispatcher.dispatch({
-                type: "CHANNEL_SELECT",
-                guildId: String(guild_id),
-                channelId: String(channel_id),
-                messageId: String(message_id),
-            });
-
+        case IN.navigate: {
+            const guildId = asString(String(payload.guild_id ?? ""));
+            const channelId = asString(String(payload.channel_id ?? ""));
+            const messageId = asString(String(payload.message_id ?? ""));
+            if (!guildId || !channelId || !messageId) break;
+            FluxDispatcher.dispatch({ type: "CHANNEL_SELECT", guildId, channelId, messageId });
             break;
         }
-        case "START_STREAM": {
-            if (!startStreamFn) { logger.warn("START_STREAM: startStream fn not found"); break; }
+        case IN.startStream: {
             const userId = UserStore.getCurrentUser().id;
             const voiceState = VoiceStateStore.getVoiceStateForUser(userId);
             if (!voiceState?.channelId) break;
             const channel = ChannelStore.getChannel(voiceState.channelId);
             if (!channel) break;
 
-            const soundEnabled = defaultCaptureSound();
-
+            const sound = defaultCaptureSound();
             if (payload.source === "game") {
-                const games = RunningGameStore?.getRunningGames?.() ?? [];
-                const game = games[0];
+                const game = RunningGameStore.getRunningGames().find(g => g.pid);
                 if (!game) { logger.warn("START_STREAM(game): no running game detected"); break; }
-                startStreamFn(channel.guild_id ?? null, voiceState.channelId, {
+                startStream(channel.guild_id ?? null, voiceState.channelId, {
                     pid: game.pid,
                     sourceId: `window:${game.pid}:0`,
-                    sourceName: game.name ?? "Game",
-                    audioSourceId: game.name ?? "Game",
-                    sound: soundEnabled,
+                    sourceName: game.name,
+                    audioSourceId: game.name,
+                    sound,
                     previewDisabled: false,
                 });
             } else {
-                startStreamFn(channel.guild_id ?? null, voiceState.channelId, {
+                startStream(channel.guild_id ?? null, voiceState.channelId, {
                     pid: null,
                     sourceId: "screen:0",
                     sourceName: "Screen",
                     audioSourceId: "Screen",
-                    sound: soundEnabled,
+                    sound,
                     previewDisabled: false,
                 });
             }
             break;
         }
-        case "TOGGLE_CAMERA": {
-            const enabled = MediaEngineStore?.isVideoEnabled?.() ?? false;
-            FluxDispatcher.dispatch({ type: "MEDIA_ENGINE_SET_VIDEO_ENABLED", enabled: !enabled });
+        case IN.toggleCamera:
+            FluxDispatcher.dispatch({ type: "MEDIA_ENGINE_SET_VIDEO_ENABLED", enabled: !MediaEngineStore.isVideoEnabled() });
             break;
-        }
-        case "PLAY_SOUNDBOARD_SOUND": {
-            const { soundId, guildId } = payload;
-            if (!soundId) break;
+        case IN.playSoundboardSound: {
+            const soundId = asString(payload.soundId);
+            const guildId = asString(payload.guildId);
             const voiceId = SelectedChannelStore.getVoiceChannelId();
-            if (!voiceId) break;
+            if (!soundId || !voiceId) break;
             // source_guild_id signals a cross-server (external) soundboard play, which
             // requires the target server to be boost level 2+. Playing a server's own
-            // sound in that same server must omit it, or Discord returns 50101.
+            // sound in that same server, or a default sound, must omit it, or Discord returns 50101.
             const voiceGuildId = ChannelStore.getChannel(voiceId)?.guild_id;
             const body: Record<string, string> = { sound_id: soundId };
-            if (guildId && guildId !== voiceGuildId) body.source_guild_id = guildId;
-            RestAPI.post({
-                url: Constants.Endpoints.SEND_SOUNDBOARD_SOUND(voiceId),
-                body
-            }).catch((e: any) => logger.error("PLAY_SOUNDBOARD_SOUND failed:", e?.body ?? e?.message ?? e));
+            if (guildId && guildId !== voiceGuildId && guildId !== PATTERNS.defaultSoundGuild) body.source_guild_id = guildId;
+            RestAPI.post({ url: Constants.Endpoints.SEND_SOUNDBOARD_SOUND(voiceId), body })
+                .catch(e => logger.error("PLAY_SOUNDBOARD_SOUND failed:", e?.body ?? e?.message ?? e));
             break;
         }
-        case "SET_VOICE_CHANNEL_CHAT":
+        case IN.setVoiceChannelChat:
             voiceChatEnabled = payload.enabled === true;
             break;
     }
 };
 
-const handleTyping = dispatch => {
-    // Only forward typing in the same server as the voice channel you're in.
-    if (!currentChannel) return;
-    const voiceChannel = ChannelStore.getChannel(currentChannel);
-    if (!voiceChannel) return;
-    const typingChannel = ChannelStore.getChannel(dispatch.channelId);
-    if (!typingChannel || typingChannel.guild_id !== voiceChannel.guild_id) return;
+/** Whether streams capture sound by default. ApplicationStreamingStore has this at runtime, but Equicord's types don't list it. */
+function defaultCaptureSound() {
+    const store: object = ApplicationStreamingStore;
+    if (!("getDefaultCaptureSettings" in store) || typeof store.getDefaultCaptureSettings !== "function") return true;
+    const capture: unknown = store.getDefaultCaptureSettings();
+    return typeof capture === "object" && capture !== null && "sound" in capture && typeof capture.sound === "boolean" ? capture.sound : true;
+}
 
-    send({ cmd: "TYPING_START", userId: dispatch.userId, channelId: dispatch.channelId });
+const inCurrentChannel = (userId: string) => !!currentChannel && VoiceStateStore.getVoiceStateForUser(userId)?.channelId === currentChannel;
+
+/** Fork-only: typing in the voice channel's server. DM calls are skipped, every DM would match there. */
+const handleTyping = ({ channelId, userId }: { channelId: string; userId: string; }) => {
+    const guildId = currentChannel ? ChannelStore.getChannel(currentChannel)?.guild_id : undefined;
+    if (!guildId || ChannelStore.getChannel(channelId)?.guild_id !== guildId) return;
+    send({ cmd: OUT.typingStart, userId, channelId });
 };
 
-const handleSpeaking = dispatch => {
-    if (!currentChannel || dispatch.channelId !== currentChannel) return;
-    send({ cmd: "SPEAKING_UPDATE", userId: dispatch.userId, speaking: !!dispatch.speakingFlags });
+/** Discord's SPEAKING event has no channel, so the user's voice state decides whether it belongs to your channel. */
+const handleSpeaking = ({ userId, speakingFlags }: { userId: string; speakingFlags: number; }) => {
+    if (!inCurrentChannel(userId)) return;
+    send({ cmd: OUT.voiceStateUpdate, state: { userId, speaking: !!speakingFlags } });
 };
 
-const handleMessageNotification = dispatch => {
+const handleMessageNotification = (dispatch: { title: string; body: string; icon: string; message: { guild_id?: string; channel_id: string; id: string; }; }) => {
     send({
-        cmd: "MESSAGE_NOTIFICATION",
+        cmd: OUT.messageNotification,
         message: {
             title: dispatch.title,
             body: dispatch.body,
@@ -471,79 +431,71 @@ const handleMessageNotification = dispatch => {
     });
 };
 
-// Discord fires STREAM_CREATE/STREAM_DELETE (not VOICE_STATE_UPDATES) when a
-// user starts/stops streaming, so we re-emit that user's voice state with an
-// explicit streaming flag to keep the overlay in sync.
-const handleStreamChange = (streaming: boolean) => async (dispatch: any) => {
-    if (!currentChannel) return;
-    // streamKey: "guild:<guildId>:<channelId>:<userId>" or "call:<channelId>:<userId>"
-    const userId = String(dispatch.streamKey || "").split(":").pop();
-    if (!userId) return;
+/** A stream in your channel started, stopped or changed: send that user's voice state as the store has it now. */
+const handleStreamChange = async ({ streamKey }: { streamKey?: string; }) => {
+    const userId = String(streamKey ?? "").split(":").pop();
+    if (!userId || !currentChannel || !inCurrentChannel(userId)) return;
     const voiceState = VoiceStateStore.getVoiceStateForUser(userId);
-    if (!voiceState || voiceState.channelId !== currentChannel) return;
-    const guildId = ChannelStore.getChannel(currentChannel)?.guild_id;
-    const state = await stateToPayload(guildId, { ...voiceState, userId });
-    state.streaming = streaming;
-    send({ cmd: "VOICE_STATE_UPDATE", state });
+    if (!voiceState) return;
+    const channelId = currentChannel;
+    const state = await stateToPayload(ChannelStore.getChannel(channelId)?.guild_id, voiceState);
+    if (currentChannel === channelId) send({ cmd: OUT.voiceStateUpdate, state });
 };
 
-const handleVoiceStateUpdates = async dispatch => {
+async function processVoiceStates(voiceStates: VoiceStateFields[]) {
     const userId = UserStore.getCurrentUser()?.id;
 
-    for (const state of dispatch.voiceStates) {
-        const ourState = state.userId === userId;
+    for (const state of voiceStates) {
         const { guildId } = state;
 
-        if (ourState) {
+        if (state.userId === userId) {
             if (state.channelId && state.channelId !== currentChannel) {
-                const voiceStates = await waitForPopulate(() =>
-                    VoiceStateStore?.getVoiceStatesForChannel(state.channelId)
-                );
-
-                await sendChannelJoined(guildId, state.channelId, voiceStates);
-                currentChannel = state.channelId;
-                sendSoundboardUpdate();
-
+                // Recorded before any waiting, so leaving or a second update meanwhile sees the new channel.
+                const channelId = currentChannel = state.channelId;
+                const voiceStates = VoiceStateStore.getVoiceStatesForChannel(channelId);
+                if (await sendChannelJoined(guildId, channelId, voiceStates)) sendSoundboardUpdate();
                 break;
             } else if (!state.channelId) {
-                send({ cmd: "CHANNEL_LEFT" });
                 currentChannel = null;
-
+                send({ cmd: OUT.channelLeft });
                 break;
             }
         }
 
-        if (
-            !!currentChannel &&
-            (state.channelId === currentChannel ||
-                state.oldChannelId === currentChannel)
-        ) {
-            send({ cmd: "VOICE_STATE_UPDATE", state: await stateToPayload(guildId, state as VoiceState) });
+        if (currentChannel && (state.channelId === currentChannel || state.oldChannelId === currentChannel)) {
+            const channelId = currentChannel;
+            const payload = await stateToPayload(guildId, state);
+            if (currentChannel === channelId) send({ cmd: OUT.voiceStateUpdate, state: payload });
         }
     }
-};
+}
 
-const handleStreamWatchers = async () => {
-    if (!currentChannel) return;
-    const voiceStates = VoiceStateStore.getVoiceStatesForChannel(currentChannel);
-    if (!voiceStates) return;
-
-    const guildId = ChannelStore.getChannel(currentChannel)?.guild_id;
-    if (!guildId) return;
-
-    await sendChannelJoined(guildId, currentChannel, voiceStates);
+const handleVoiceStateUpdates = ({ voiceStates }: { voiceStates: VoiceStateFields[]; }) => {
+    voiceQueue = voiceQueue.then(() => processVoiceStates(voiceStates)).catch(err => logger.error("Handling voice states failed", err));
 };
 
 /** Forwards messages in your voice channel's chat to Orbolay, once it asked for them. */
-const handleMessageCreate = async ({ channelId, message }) => {
-    if (!voiceChatEnabled || !currentChannel || channelId !== currentChannel || !message?.guild_id) return;
+const handleMessageCreate = async ({ channelId, message, optimistic }: {
+    channelId: string;
+    optimistic?: boolean;
+    message?: {
+        id: string;
+        type: number;
+        guild_id?: string;
+        content: string;
+        author: { id: string; username: string; global_name?: string | null; globalName?: string | null; avatar?: string | null; };
+        mentions?: { id: string; username: string; global_name?: string | null; globalName?: string | null; }[];
+    };
+}) => {
+    // Your own messages arrive twice, first as an optimistic local copy.
+    if (optimistic || !voiceChatEnabled || !currentChannel || channelId !== currentChannel || !message?.guild_id) return;
     if (StreamerModeStore.enabled) return;
 
     const { author } = message;
-    const nick = await customNameFor(message.guild_id, author.id) || usernameFor(message.guild_id, author.id);
+    const nick = (await customNames(message.guild_id))[author.id] || usernameFor(message.guild_id, author.id);
 
     send({
-        cmd: "VOICE_CHANNEL_MESSAGE",
+        cmd: OUT.voiceChannelMessage,
         channel_id: channelId,
         channel_name: ChannelStore.getChannel(channelId)?.name ?? null,
         guild_name: GuildStore.getGuild(message.guild_id)?.name ?? null,
@@ -565,26 +517,54 @@ const handleMessageCreate = async ({ channelId, message }) => {
     });
 };
 
-const handleStreamerMode = dispatch => {
-    send({ cmd: "STREAMER_MODE", enabled: dispatch.value });
+const handleStreamerMode = () => {
+    send({ cmd: OUT.streamerMode, enabled: StreamerModeStore.enabled });
 };
 
 const cleanWebSocket = () => {
-    if (ws) {
-        ws.onopen = null;
-        ws.onclose = null;
-        ws.onerror = null;
-        ws.onmessage = null;
-        try {
-            ws.close();
-        } catch (e) {
-            logger.error("Failed to close WebSocket:", e);
-        }
-        ws = null;
-    }
+    if (stableTimer) clearTimeout(stableTimer);
+    stableTimer = null;
+    if (!ws) return;
+    ws.onopen = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    ws.onmessage = null;
+    ws.close();
+    ws = null;
 };
 
+/** Everything sent after connecting. Stops as soon as this socket is no longer the current one. */
+async function onConnected(socket: WebSocket) {
+    const alive = () => ws === socket && shouldConnect;
+
+    // Only reset the backoff once the connection proved stable, so a server that accepts and drops still backs off.
+    stableTimer = setTimeout(() => {
+        if (alive()) reconnectDelay = minDelayMs();
+    }, STABLE_CONNECTION_MS);
+
+    notify("Connected to Orbolay server", "success");
+
+    const userId = UserStore.getCurrentUser()?.id;
+    if (!userId) return;
+    send({ cmd: OUT.registerConfig, userId });
+
+    if (settings.store.sendConnectedNotification)
+        send(notificationPayload("Connected ✅", `${detectClient().name} is now connected to Orbolay`));
+
+    // Let the client know whether we are in streamer mode
+    handleStreamerMode();
+
+    const channelId = VoiceStateStore.getVoiceStateForUser(userId)?.channelId;
+    currentChannel = channelId ?? null;
+    if (!channelId) return;
+
+    const guildId = ChannelStore.getChannel(channelId)?.guild_id ?? undefined;
+    const channelState = VoiceStateStore.getVoiceStatesForChannel(channelId);
+    if (await sendChannelJoined(guildId, channelId, channelState) && alive()) sendSoundboardUpdate();
+}
+
 const connect = () => {
+    reconnectTimeout = null;
     if (!shouldConnect) return;
 
     cleanWebSocket();
@@ -592,66 +572,42 @@ const connect = () => {
 
     logger.info(`Connecting to Orbolay server on port ${settings.store.port}...`);
 
-    ws = new WebSocket("ws://127.0.0.1:" + settings.store.port);
+    let socket: WebSocket;
+    try {
+        socket = ws = new WebSocket(PATTERNS.host + settings.store.port);
+    } catch (err) {
+        logger.error("Couldn't open the WebSocket, check the port setting", err);
+        return;
+    }
 
-    ws.onopen = async () => {
+    socket.onopen = () => {
         logger.info("Connected to Orbolay server");
         wasConnected = true;
         isRetrying = false;
-        reconnectDelay = (settings.store.minReconnectDelay ?? 1) * 1000;
-
-        notify("Connected to Orbolay server", "success");
-
-        const userId = await waitForPopulate(() => UserStore.getCurrentUser()?.id);
-        if (!userId) return;
-
-        sendConfig();
-
-        if (settings.store.sendConnectedNotification) {
-            send({
-                cmd: "MESSAGE_NOTIFICATION",
-                message: {
-                    title: "Connected ✅",
-                    body: `${detectClient().name} is now connected to Orbolay`,
-                    icon: ORBOLAY_ICON,
-                    guildId: "0",
-                    channelId: "0",
-                    messageId: "0",
-                }
-            });
-        }
-
-        // Let the client know whether we are in streamer mode
-        send({ cmd: "STREAMER_MODE", enabled: StreamerModeStore.enabled });
-
-        const userVoiceState = VoiceStateStore.getVoiceStateForUser(userId);
-        if (!userVoiceState?.channelId) return;
-
-        const channel = ChannelStore.getChannel(userVoiceState.channelId);
-        if (!channel) return;
-
-        const guildId = channel.guild_id;
-        const channelState = VoiceStateStore.getVoiceStatesForChannel(userVoiceState.channelId);
-        if (!guildId || !channelState) return;
-
-        await sendChannelJoined(guildId, userVoiceState.channelId, channelState);
-        currentChannel = userVoiceState.channelId;
-        sendSoundboardUpdate();
+        onConnected(socket).catch(err => logger.error("Setting up the connection failed", err));
     };
 
-    ws.onmessage = e => {
+    socket.onmessage = e => {
+        let payload: IncomingPayload;
         try {
-            incoming(JSON.parse(e.data));
+            payload = JSON.parse(e.data);
         } catch (err) {
-            logger.error("Error parsing message:", err);
+            logger.error("Orbolay sent a message that isn't JSON:", err);
+            return;
+        }
+        try {
+            incoming(payload);
+        } catch (err) {
+            logger.error(`Handling ${String(payload.cmd)} failed:`, err);
         }
     };
 
-    ws.onerror = e => {
+    socket.onerror = e => {
         logger.error("WebSocket error:", e);
     };
 
-    ws.onclose = () => {
+    socket.onclose = () => {
+        ws = null;
         cleanWebSocket();
 
         if (wasConnected) {
@@ -663,60 +619,51 @@ const connect = () => {
             isRetrying = true;
         }
 
-        if (shouldConnect && settings.store.autoReconnect) {
-            const currentDelay = reconnectDelay;
-            const maxDelayMs = (settings.store.maxReconnectDelay ?? 60) * 1000;
-            const minDelayMs = (settings.store.minReconnectDelay ?? 1) * 1000;
-            const multiplier = settings.store.reconnectMultiplier ?? 2;
-            reconnectDelay = Math.max(minDelayMs, Math.min(reconnectDelay * multiplier, maxDelayMs));
-
-            logger.info(`Reconnecting in ${Math.round(currentDelay)}ms (next backoff: ${Math.round(reconnectDelay)}ms)`);
-
-            reconnectTimeout = setTimeout(() => {
-                connect();
-            }, currentDelay);
-        }
+        if (shouldConnect && settings.store.autoReconnect) scheduleReconnect();
     };
 };
 
 export default definePlugin({
     name: "OrbolayBridgeFork",
-    description: "Bridge plugin to connect Discord to Orbolay via WebSocket",
+    description: "Bridge plugin to connect Discord to Orbolay via WebSocket.",
     tags: ["Utility", "Voice"],
-    authors: [EquicordDevs.SpikeHD],
+    authors: [
+        EquicordDevs.SpikeHD,
+        { name: "Bluscream", id: 467777925790564352n },
+        { name: "Claude Opus 5.5", id: 0n },
+        { name: "Claude Fable 5.2", id: 0n }
+    ],
     settings,
     flux: {
         SPEAKING: handleSpeaking,
         VOICE_STATE_UPDATES: handleVoiceStateUpdates,
         RPC_NOTIFICATION_CREATE: handleMessageNotification,
         TYPING_START: handleTyping,
-        STREAMER_MODE: handleStreamerMode,
-        STREAM_WATCHERS_ADD: handleStreamWatchers,
-        STREAM_WATCHERS_REMOVE: handleStreamWatchers,
-        STREAM_CREATE: handleStreamChange(true),
-        STREAM_DELETE: handleStreamChange(false),
+        STREAMER_MODE_UPDATE: handleStreamerMode,
+        STREAM_CREATE: handleStreamChange,
+        STREAM_UPDATE: handleStreamChange,
+        STREAM_DELETE: handleStreamChange,
         MESSAGE_CREATE: handleMessageCreate,
     },
     toolboxActions: {
         "Reconnect": manualReconnect,
-        "Test Notification": sendTestNotification,
-        "Open Orbolay settings": openConfig,
+        "Test Notification": withToast(sendTestNotification),
+        "Open Orbolay settings": withToast(openConfig),
     },
 
     start() {
         shouldConnect = true;
         wasConnected = false;
         isRetrying = false;
-        reconnectDelay = (settings.store.minReconnectDelay ?? 1) * 1000;
+        reconnectDelay = minDelayMs();
         connect();
     },
 
     stop() {
         shouldConnect = false;
-        if (reconnectTimeout) {
-            clearTimeout(reconnectTimeout);
-            reconnectTimeout = null;
-        }
+        clearReconnect();
         cleanWebSocket();
+        currentChannel = null;
+        voiceChatEnabled = false;
     }
 });
