@@ -44,7 +44,8 @@ export const PATTERNS = {
     /** Discord's webpack code for starting a stream. */
     startStreamCode: 'type:"STREAM_START"',
     /** "guild:<guildId>:<channelId>:<userId>" or "call:<channelId>:<userId>". */
-    streamKey: (guildId: string, channelId: string, userId: string) => `guild:${guildId}:${channelId}:${userId}`,
+    streamKey: (guildId: string | null | undefined, channelId: string, userId: string) =>
+        guildId ? `guild:${guildId}:${channelId}:${userId}` : `call:${channelId}:${userId}`,
     /** Default soundboard sounds belong to this pseudo server. */
     defaultSoundGuild: "0",
     /** Shown in Orbolay for test and connected notifications. */
