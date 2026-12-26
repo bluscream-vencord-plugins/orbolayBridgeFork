@@ -8,6 +8,7 @@ import * as DataStore from "@api/DataStore";
 import { isPluginEnabled } from "@api/PluginManager";
 import { definePluginSettings } from "@api/Settings";
 import { Button, ButtonVariant } from "@components/Button";
+import { Grid } from "@components/Grid";
 import { detectClient } from "@plugins/_core/supportHelper";
 import showMeYourName from "@plugins/showMeYourName";
 import { EquicordDevs } from "@utils/constants";
@@ -117,11 +118,11 @@ function FeedbackButton({ label, action }: { label: string; action(): boolean; }
 }
 
 const OrbolaySettingsButtons = () => (
-    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "10px" }}>
+    <Grid columns={3} gap="10px">
         <FeedbackButton label="Reconnect" action={manualReconnect} />
         <FeedbackButton label="Send Test Notification" action={sendTestNotification} />
         <FeedbackButton label="Open Orbolay settings" action={openConfig} />
-    </div>
+    </Grid>
 );
 
 const settings = definePluginSettings({
@@ -241,6 +242,8 @@ const stateToPayload = async (guildId: string | undefined, state: VoiceStateFiel
         deaf: state.deaf || state.selfDeaf,
         mute: state.mute || state.selfMute,
         streaming: !!state.selfStream,
+        // The official app reads `camera`, the forked one `video`.
+        camera: !!state.selfVideo,
         video: !!state.selfVideo,
         watching: isWatchingMe(state.userId),
         speaking: false,
@@ -332,11 +335,11 @@ const incoming = (payload: IncomingPayload) => {
             break;
         }
         case IN.navigate: {
-            const guildId = asString(String(payload.guild_id ?? ""));
-            const channelId = asString(String(payload.channel_id ?? ""));
-            const messageId = asString(String(payload.message_id ?? ""));
-            if (!guildId || !channelId || !messageId) break;
-            FluxDispatcher.dispatch({ type: "CHANNEL_SELECT", guildId, channelId, messageId });
+            // Direct messages come without a server, and test notifications with a channel that doesn't exist.
+            const channel = ChannelStore.getChannel(asString(payload.channel_id) ?? "");
+            const messageId = asString(payload.message_id);
+            if (!channel || !messageId) break;
+            FluxDispatcher.dispatch({ type: "CHANNEL_SELECT", guildId: channel.guild_id ?? null, channelId: channel.id, messageId });
             break;
         }
         case IN.startStream: {
@@ -346,7 +349,7 @@ const incoming = (payload: IncomingPayload) => {
             const channel = ChannelStore.getChannel(voiceState.channelId);
             if (!channel) break;
 
-            const sound = defaultCaptureSound();
+            const sound = true;
             if (payload.source === "game") {
                 const game = RunningGameStore.getRunningGames().find(g => g.pid);
                 if (!game) { logger.warn("START_STREAM(game): no running game detected"); break; }
@@ -374,8 +377,9 @@ const incoming = (payload: IncomingPayload) => {
             FluxDispatcher.dispatch({ type: "MEDIA_ENGINE_SET_VIDEO_ENABLED", enabled: !MediaEngineStore.isVideoEnabled() });
             break;
         case IN.playSoundboardSound: {
-            const soundId = asString(payload.soundId);
-            const guildId = asString(payload.guildId);
+            // The forked app sends soundId and guildId, the official one sound_id and source_guild_id.
+            const soundId = asString(payload.soundId ?? payload.sound_id);
+            const guildId = asString(payload.guildId ?? payload.source_guild_id);
             const voiceId = SelectedChannelStore.getVoiceChannelId();
             if (!soundId || !voiceId) break;
             // source_guild_id signals a cross-server (external) soundboard play, which
@@ -393,14 +397,6 @@ const incoming = (payload: IncomingPayload) => {
             break;
     }
 };
-
-/** Whether streams capture sound by default. ApplicationStreamingStore has this at runtime, but Equicord's types don't list it. */
-function defaultCaptureSound() {
-    const store: object = ApplicationStreamingStore;
-    if (!("getDefaultCaptureSettings" in store) || typeof store.getDefaultCaptureSettings !== "function") return true;
-    const capture: unknown = store.getDefaultCaptureSettings();
-    return typeof capture === "object" && capture !== null && "sound" in capture && typeof capture.sound === "boolean" ? capture.sound : true;
-}
 
 const inCurrentChannel = (userId: string) => !!currentChannel && VoiceStateStore.getVoiceStateForUser(userId)?.channelId === currentChannel;
 
@@ -456,6 +452,9 @@ async function processVoiceStates(voiceStates: VoiceStateFields[]) {
                 if (await sendChannelJoined(guildId, channelId, voiceStates)) sendSoundboardUpdate();
                 break;
             } else if (!state.channelId) {
+                // Switching servers also sends a leave for the old server, which can arrive after the join.
+                const current = currentChannel ? ChannelStore.getChannel(currentChannel) : undefined;
+                if (current && (current.guild_id ?? null) !== (guildId ?? null)) continue;
                 currentChannel = null;
                 send({ cmd: OUT.channelLeft });
                 break;
@@ -470,9 +469,11 @@ async function processVoiceStates(voiceStates: VoiceStateFields[]) {
     }
 }
 
-const handleVoiceStateUpdates = ({ voiceStates }: { voiceStates: VoiceStateFields[]; }) => {
-    voiceQueue = voiceQueue.then(() => processVoiceStates(voiceStates)).catch(err => logger.error("Handling voice states failed", err));
+const enqueue = (task: () => Promise<void>) => {
+    voiceQueue = voiceQueue.then(task).catch(err => logger.error("Handling voice states failed", err));
 };
+
+const handleVoiceStateUpdates = ({ voiceStates }: { voiceStates: VoiceStateFields[]; }) => enqueue(() => processVoiceStates(voiceStates));
 
 /** Forwards messages in your voice channel's chat to Orbolay, once it asked for them. */
 const handleMessageCreate = async ({ channelId, message, optimistic }: {
@@ -533,34 +534,44 @@ const cleanWebSocket = () => {
     ws = null;
 };
 
-/** Everything sent after connecting. Stops as soon as this socket is no longer the current one. */
-async function onConnected(socket: WebSocket) {
-    const alive = () => ws === socket && shouldConnect;
-
-    // Only reset the backoff once the connection proved stable, so a server that accepts and drops still backs off.
-    stableTimer = setTimeout(() => {
-        if (alive()) reconnectDelay = minDelayMs();
-    }, STABLE_CONNECTION_MS);
-
-    notify("Connected to Orbolay server", "success");
-
+/**
+ * Tells Orbolay who you are and which voice channel you're in. Runs after connecting to Orbolay and again whenever
+ * Discord logs in: the plugin can start before anyone is logged in, and the account can change.
+ */
+async function register() {
     const userId = UserStore.getCurrentUser()?.id;
-    if (!userId) return;
-    send({ cmd: OUT.registerConfig, userId });
-
-    if (settings.store.sendConnectedNotification)
-        send(notificationPayload("Connected ✅", `${detectClient().name} is now connected to Orbolay`));
+    if (!userId || !send({ cmd: OUT.registerConfig, userId })) return;
 
     // Let the client know whether we are in streamer mode
     handleStreamerMode();
 
     const channelId = VoiceStateStore.getVoiceStateForUser(userId)?.channelId;
+    const previous = currentChannel;
     currentChannel = channelId ?? null;
-    if (!channelId) return;
+    if (!channelId) {
+        if (previous) send({ cmd: OUT.channelLeft });
+        return;
+    }
 
     const guildId = ChannelStore.getChannel(channelId)?.guild_id ?? undefined;
     const channelState = VoiceStateStore.getVoiceStatesForChannel(channelId);
-    if (await sendChannelJoined(guildId, channelId, channelState) && alive()) sendSoundboardUpdate();
+    if (await sendChannelJoined(guildId, channelId, channelState)) sendSoundboardUpdate();
+}
+
+/** Everything sent after connecting. */
+function onConnected(socket: WebSocket) {
+    // Only reset the backoff once the connection proved stable, so a server that accepts and drops still backs off.
+    stableTimer = setTimeout(() => {
+        if (ws === socket && shouldConnect) reconnectDelay = minDelayMs();
+    }, STABLE_CONNECTION_MS);
+
+    notify("Connected to Orbolay server", "success");
+
+    if (settings.store.sendConnectedNotification)
+        send(notificationPayload("Connected ✅", `${detectClient().name} is now connected to Orbolay`));
+
+    // Queued behind pending voice updates, so they can't overwrite the channel this reports.
+    enqueue(register);
 }
 
 const connect = () => {
@@ -584,7 +595,7 @@ const connect = () => {
         logger.info("Connected to Orbolay server");
         wasConnected = true;
         isRetrying = false;
-        onConnected(socket).catch(err => logger.error("Setting up the connection failed", err));
+        onConnected(socket);
     };
 
     socket.onmessage = e => {
@@ -644,6 +655,7 @@ export default definePlugin({
         STREAM_UPDATE: handleStreamChange,
         STREAM_DELETE: handleStreamChange,
         MESSAGE_CREATE: handleMessageCreate,
+        CONNECTION_OPEN: () => enqueue(register),
     },
     toolboxActions: {
         "Reconnect": manualReconnect,

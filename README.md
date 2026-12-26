@@ -12,6 +12,13 @@ Enable either this or the built-in OrbolayBridge, not both, or both will connect
 - Live streamer mode changes are forwarded, not just the state when connecting.
 - Every message to Orbolay goes through one helper that skips sending while the connection isn't open, so Discord events no longer throw "Still in CONNECTING state" while Orbolay isn't running.
 - Voice updates are handled in order, and a channel you already left is never reported as joined.
+- Switching to a voice channel in another server no longer shows you as disconnected when the old server's leave arrives late.
+- Orbolay is told who you are again whenever Discord logs in, so it also works when Orbolay connects before Discord has loaded your account, and after switching accounts.
+- Clicking a direct message notification in Orbolay opens it. The built-in plugin only handles server messages.
+- The official app's soundboard works: it sends `PLAY_SOUNDBOARD_SOUND` with `sound_id` and `source_guild_id`, which the built-in plugin doesn't handle.
+- Voice states carry `camera`, which the official app reads.
+
+Not handled, same as the built-in plugin: the official app's `SET_USER_VOLUME` (the volume slider in its user menu).
 
 ## Fork-only protocol additions
 
@@ -24,7 +31,7 @@ These need a forked Orbolay that understands them. The official app ignores them
 | to Orbolay | voice state fields `video`, `watching` | Camera on, and whether they watch your stream. |
 | from Orbolay | `START_STREAM` `{ source: "game" \| "screen" }` | Start streaming the running game or the screen. |
 | from Orbolay | `TOGGLE_CAMERA` | Toggle your camera. |
-| from Orbolay | `PLAY_SOUNDBOARD_SOUND` `{ soundId, guildId }` | Play a soundboard sound in your voice channel. |
+| from Orbolay | `PLAY_SOUNDBOARD_SOUND` `{ soundId, guildId }` | Play a soundboard sound in your voice channel. The official app's `{ sound_id, source_guild_id }` works too. |
 
 Speaking is sent the way the official app expects it, as `VOICE_STATE_UPDATE` with `{ userId, speaking }`.
 
